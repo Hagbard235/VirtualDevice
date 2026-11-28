@@ -1,5 +1,7 @@
 <?php
 
+require_once __DIR__ . '/NachreichenGuard.php';
+
 /**
  * Meldungszentrale
  *
@@ -63,6 +65,9 @@ class Meldungszentrale extends IPSModule {
         // Schaltet die WEICHEN Filter ab (Rueckbau auf Phase-1-Verhalten).
         // Harte Schutzfilter bleiben davon unberuehrt.
         $this->RegisterPropertyBoolean("PolitikAktiv", true);
+        $this->RegisterPropertyBoolean("VorhaltenAktiv", true);
+        $this->RegisterPropertyInteger("VorhaltenVerzoegerungSekunden", 5);
+        $this->RegisterPropertyInteger("VorhaltenAbstandSekunden", 10);
         $this->RegisterPropertyString("RuheVon", "");
         $this->RegisterPropertyString("RuheBis", "");
         $this->RegisterPropertyInteger("GlobalDndVarID", 0);
@@ -86,6 +91,7 @@ class Meldungszentrale extends IPSModule {
         // Timer je Aktion - das erzeugte nur Objekt- und Zustandschurn.
         $this->RegisterTimer("Faellig", 0, 'MZ_Faellig($_IPS[\'TARGET\']);');
         $this->RegisterTimer("Aufraeumen", 0, 'MZ_Aufraeumen($_IPS[\'TARGET\']);');
+        $this->RegisterTimer("Nachreichen", 0, 'MZ_Nachreichen($_IPS[\'TARGET\']);');
 
         // Eigene Darstellung ueber das HTML-SDK. Ohne diesen Aufruf
         // wird GetVisualizationTile nie abgefragt.
@@ -96,6 +102,7 @@ class Meldungszentrale extends IPSModule {
     public function ApplyChanges() {
         parent::ApplyChanges();
         $this->RegisterMessage(0, IPS_KERNELSTARTED);
+        $this->SignaleRegistrieren();
 
         $this->VerzeichnisseAnlegen();
         $this->RegisterHook("/hook/meldungszentrale");
@@ -116,10 +123,19 @@ class Meldungszentrale extends IPSModule {
     }
 
     public function MessageSink($TimeStamp, $SenderID, $Message, $Data) {
-        if ($Message != IPS_KERNELSTARTED) return;
-        $this->Recovery();
-        $this->NachLaufAktualisieren();
-        $this->SetTimerInterval("Aufraeumen", 15 * 60 * 1000);
+        if ($Message == IPS_KERNELSTARTED) {
+            $this->SignaleRegistrieren();
+            $this->Recovery();
+            $this->NachLaufAktualisieren();
+            $this->SetTimerInterval("Aufraeumen", 15 * 60 * 1000);
+            return;
+        }
+        if ($Message == VM_UPDATE) {
+            if (!$this->ReadPropertyBoolean("VorhaltenAktiv")) return;
+            if (isset($Data[1]) && !(bool)$Data[1]) return;
+            if ($this->GetBuffer("HatVorgehaltene") !== "1") return;
+            $this->NachreichenPlanen($this->ReadPropertyInteger("VorhaltenVerzoegerungSekunden"));
+        }
     }
 
     // ==================================================================
@@ -151,6 +167,17 @@ class Meldungszentrale extends IPSModule {
             }
             if ($this->IstRuhezeit($from, $to)) continue;
             $zones[] = $z['Key'];
+        }
+        $vorhalten = (bool)($opt['vorhalten'] ?? false);
+        if ($vorhalten && count($zones) === 0) {
+            foreach ($this->ListeAus("Zonen") as $row) {
+                $z = $this->ZoneFinden((string)($row['Key'] ?? ''));
+                if ($z === null || !$z['Aktiv']) continue;
+                $presence = (int)$z['PraesenzVarID'];
+                if ($presence > 0 && IPS_VariableExists($presence)) {
+                    $zones[] = $z['Key'];
+                }
+            }
         }
         $opt['zone'] = array_values(array_unique($zones));
         $result = json_decode($this->Melden(json_encode($opt, JSON_UNESCAPED_UNICODE)), true);
@@ -320,19 +347,19 @@ class Meldungszentrale extends IPSModule {
                     return ["ok" => false, "fehlercode" => "dedup_konflikt", "meldungID" => $vorhanden["meldungID"]];
                 }
                 return $this->Anlegen($q, $quelle, $ereignis, $titel, $text, $dring, $vertraulich,
-                                      $zonen, $empf, $aktionen, $sek, $dedupKey, $finger, $warnungen, $anAlle, $sache);
+                                      $zonen, $empf, $aktionen, $sek, $dedupKey, $finger, $warnungen, $anAlle, $sache, $opt);
             } finally {
                 IPS_SemaphoreLeave($lock);
             }
         }
         return $this->Anlegen($q, $quelle, $ereignis, $titel, $text, $dring, $vertraulich,
-                              $zonen, $empf, $aktionen, $sek, "", $finger, $warnungen, $anAlle, $sache);
+                              $zonen, $empf, $aktionen, $sek, "", $finger, $warnungen, $anAlle, $sache, $opt);
     }
 
     private function Anlegen(array $q, string $quelle, string $ereignis, string $titel, string $text,
                              string $dring, bool $vertraulich, array $zonen, array $empf,
                              array $aktionen, int $sek, string $dedupKey, string $finger,
-                             array $warnungen, bool $anAlle = false, string $sache = ""): array {
+                             array $warnungen, bool $anAlle = false, string $sache = "", array $opt = []): array {
 
         // --- 6. Flutschutz ------------------------------------------------
         // Der RateKey wird SERVERSEITIG gebildet. Ein im Aufruf mitgesandter
@@ -372,6 +399,7 @@ class Meldungszentrale extends IPSModule {
         // geteilter Zustand mit eigener Race Condition.
         $meldungID = "m" . bin2hex(random_bytes(16));
         $jetzt = time();
+        $gueltigBis = $jetzt + $sek;
         $meldung = [
             "meldungID"     => $meldungID,
             "revision"      => 1,
@@ -390,9 +418,10 @@ class Meldungszentrale extends IPSModule {
             "zone"          => $zonen,
             "empfaenger"    => $empf,
             "erstellt"      => $jetzt,
-            "gueltigBis"    => $jetzt + $sek,
+            "gueltigBis"    => $gueltigBis,
             "aktionen"      => $aktionen,
             "auftraege"     => [],
+            "vorhalten"     => MZNachreichenGuard::vorhaltenInitialisieren($opt, $jetzt, $gueltigBis),
             "status"        => "angenommen"
         ];
 
@@ -441,26 +470,62 @@ class Meldungszentrale extends IPSModule {
      *                           Erinnerung: Die Anzeige fuehrt die Meldung
      *                           bereits, sie braucht keinen zweiten Eintrag.
      */
-    private function Routen(string $meldungID, bool $nurFluechtig = false) {
+    private function Routen(string $meldungID, bool $nurFluechtig = false, ?array $nurKanaele = null): int {
         $m = $this->MeldungLesen($meldungID);
-        if ($m === null) return;
+        if ($m === null) return 0;
 
+        $jetzt = time();
         $kandidaten = $this->Kandidaten($m);
         $ausgewaehlt = [];
         $abgelehnt = [];
+        $vorgehaltenNeu = [];
+
+        $vorhalten = is_array($m["vorhalten"] ?? null)
+            ? MZNachreichenGuard::bereinigeAbgelaufene($m["vorhalten"], $jetzt)
+            : ["aktiv" => false, "einmalImHaus" => true, "bis" => 0, "kanaele" => []];
+        $vorhaltenAlt = $vorhalten;
+        $kannVorhalten = $this->ReadPropertyBoolean("PolitikAktiv")
+            && $this->ReadPropertyBoolean("VorhaltenAktiv")
+            && !empty($vorhalten["aktiv"])
+            && $jetzt <= (int)($vorhalten["bis"] ?? 0);
 
         foreach ($kandidaten as $k) {
+            if ($nurKanaele !== null && !in_array($k["Key"], $nurKanaele, true)) continue;
+
             // Still uebersprungen, nicht journalisiert: Dass ein persistenter
             // Kanal bei einer Erinnerung aussen vor bleibt, ist der Zweck der
             // Uebung und kein Befund.
             if ($nurFluechtig && strtolower((string)($k["Lebensdauer"] ?? "")) !== "fluechtig") continue;
+
+            if ($nurKanaele !== null) {
+                $bisherStatus = $m["auftraege"][$k["Key"]]["status"] ?? "";
+                if (in_array($bisherStatus, [self::AUFTRAG_ANGENOMMEN, self::AUFTRAG_BESTAETIGT], true)) {
+                    $vorhalten = MZNachreichenGuard::kanalZugestellt($vorhalten, $k["Key"], (string)$k["Adressierung"]);
+                    continue;
+                }
+            }
 
             $grund = $this->HarterFilter($m, $k);
             if ($grund !== "") { $abgelehnt[$k["Key"]] = $grund; continue; }
 
             if ($this->ReadPropertyBoolean("PolitikAktiv")) {
                 $grund = $this->WeicherFilter($m, $k);
-                if ($grund !== "") { $abgelehnt[$k["Key"]] = $grund; continue; }
+                if ($grund !== "") {
+                    $abgelehnt[$k["Key"]] = $grund;
+                    if ($kannVorhalten && MZNachreichenGuard::istVorhalteGrund($grund)) {
+                        $vorhalten = MZNachreichenGuard::kanalVormerken(
+                            $vorhalten,
+                            $k["Key"],
+                            $grund,
+                            (string)($k["Lebensdauer"] ?? ""),
+                            $jetzt
+                        );
+                        if (isset($vorhalten["kanaele"][$k["Key"]]) && !isset($vorhaltenAlt["kanaele"][$k["Key"]])) {
+                            $vorgehaltenNeu[$k["Key"]] = $grund;
+                        }
+                    }
+                    continue;
+                }
             }
             $ausgewaehlt[] = $k;
         }
@@ -468,20 +533,42 @@ class Meldungszentrale extends IPSModule {
         $ausgewaehlt = $this->ZustellmodusAnwenden($ausgewaehlt);
 
         foreach ($abgelehnt as $key => $grund) {
-            $this->JournalAnhaengen(["typ" => "gefiltert", "meldungID" => $meldungID,
+            if ($nurKanaele === null || !isset($vorhalten["kanaele"][$key])) {
+                $this->JournalAnhaengen(["typ" => "gefiltert", "meldungID" => $meldungID,
+                                         "kanal" => $key, "grund" => $grund]);
+            }
+        }
+        foreach ($vorgehaltenNeu as $key => $grund) {
+            $this->JournalAnhaengen(["typ" => "vorgehalten", "meldungID" => $meldungID,
                                      "kanal" => $key, "grund" => $grund]);
         }
 
         if (count($ausgewaehlt) === 0) {
-            $this->JournalAnhaengen(["typ" => "kein_kanal", "meldungID" => $meldungID]);
-            return;
+            if ($vorhalten !== $vorhaltenAlt) {
+                $lock = $this->StoreLockName($meldungID);
+                if (IPS_SemaphoreEnter($lock, self::LOCK_MS)) {
+                    try {
+                        $m = $this->MeldungLesen($meldungID);
+                        if ($m !== null) {
+                            $m["vorhalten"] = $vorhalten;
+                            $this->MeldungSchreiben($m);
+                        }
+                    } finally {
+                        IPS_SemaphoreLeave($lock);
+                    }
+                }
+            }
+            if ($nurKanaele === null) {
+                $this->JournalAnhaengen(["typ" => "kein_kanal", "meldungID" => $meldungID]);
+            }
+            return 0;
         }
 
         $lock = $this->StoreLockName($meldungID);
-        if (!IPS_SemaphoreEnter($lock, self::LOCK_MS)) return;
+        if (!IPS_SemaphoreEnter($lock, self::LOCK_MS)) return 0;
         try {
             $m = $this->MeldungLesen($meldungID);
-            if ($m === null) return;
+            if ($m === null) return 0;
             foreach ($ausgewaehlt as $k) {
                 $m["auftraege"][$k["Key"]] = [
                     "status"   => self::AUFTRAG_GEPLANT,
@@ -490,7 +577,9 @@ class Meldungszentrale extends IPSModule {
                     "ackBis"   => time() + max(5, (int)$k["AckTimeoutSekunden"]),
                     "fehler"   => ""
                 ];
+                $vorhalten = MZNachreichenGuard::kanalZugestellt($vorhalten, $k["Key"], (string)$k["Adressierung"]);
             }
+            $m["vorhalten"] = $vorhalten;
             $m["status"] = "geroutet";
             $this->MeldungSchreiben($m);
         } finally {
@@ -499,6 +588,7 @@ class Meldungszentrale extends IPSModule {
 
         foreach ($ausgewaehlt as $k) $this->AdapterAufrufen($meldungID, $k);
         $this->NachLaufAktualisieren();
+        return count($ausgewaehlt);
     }
 
     /** Adressierungsmatrix aus Konzept 6.1. */
@@ -994,6 +1084,105 @@ class Meldungszentrale extends IPSModule {
             }
         }
         $this->NachLaufAktualisieren();
+        if ($this->ReadPropertyBoolean("VorhaltenAktiv") && $this->GetBuffer("HatVorgehaltene") === "1") {
+            $this->Nachreichen();
+        }
+    }
+
+    public function Nachreichen() {
+        $lock = "MZ_Nachreichen_" . $this->InstanceID;
+        if (!IPS_SemaphoreEnter($lock, self::LOCK_MS)) return;
+        try {
+            $this->SetTimerInterval("Nachreichen", 0);
+            $this->SetBuffer("NachreichenGeplantBis", "0");
+            if (!$this->ReadPropertyBoolean("VorhaltenAktiv")) return;
+
+            $jetzt = time();
+            $offene = $this->OffeneMeldungen();
+            foreach ($offene as $idx => $m) {
+                if (!is_array($m["vorhalten"] ?? null)) continue;
+                $vh = MZNachreichenGuard::bereinigeAbgelaufene($m["vorhalten"], $jetzt);
+                if ($vh !== $m["vorhalten"]) {
+                    $mlock = $this->StoreLockName($m["meldungID"]);
+                    if (IPS_SemaphoreEnter($mlock, self::LOCK_MS)) {
+                        try {
+                            $cur = $this->MeldungLesen($m["meldungID"]);
+                            if ($cur !== null) {
+                                $cur["vorhalten"] = $vh;
+                                $this->MeldungSchreiben($cur);
+                            }
+                        } finally {
+                            IPS_SemaphoreLeave($mlock);
+                        }
+                    }
+                    $offene[$idx]["vorhalten"] = $vh;
+                }
+            }
+
+            $kandidaten = MZNachreichenGuard::sortiereKandidaten($offene, self::DRINGLICHKEIT);
+            $gesendet = 0;
+            foreach ($kandidaten as $m) {
+                $kanaele = array_keys($m["vorhalten"]["kanaele"]);
+                if (count($kanaele) === 0) continue;
+                $gesendet = $this->Routen($m["meldungID"], true, $kanaele);
+                if ($gesendet > 0) {
+                    break;
+                }
+            }
+
+            $this->NachLaufAktualisieren();
+            if ($gesendet > 0 && $this->GetBuffer("HatVorgehaltene") === "1") {
+                $abstand = max(3, $this->ReadPropertyInteger("VorhaltenAbstandSekunden"));
+                $this->NachreichenPlanen($abstand);
+            }
+        } finally {
+            IPS_SemaphoreLeave($lock);
+        }
+    }
+
+    private function NachreichenPlanen(int $sekunden) {
+        $sek = max(1, $sekunden);
+        $jetzt = time();
+        $ziel = $jetzt + $sek;
+        $geplantBis = (int)$this->GetBuffer("NachreichenGeplantBis");
+        if ($geplantBis > $jetzt && $geplantBis <= $ziel) {
+            return;
+        }
+        $this->SetBuffer("NachreichenGeplantBis", (string)$ziel);
+        $this->SetTimerInterval("Nachreichen", $sek * 1000);
+    }
+
+    private function SignaleRegistrieren() {
+        foreach ($this->GetMessageList() as $senderID => $messages) {
+            if (in_array(VM_UPDATE, $messages, true)) {
+                $this->UnregisterMessage((int)$senderID, VM_UPDATE);
+            }
+        }
+        $ids = [];
+        foreach ($this->ListeAus("Zonen") as $z) {
+            $pid = (int)($z["PraesenzVarID"] ?? 0);
+            if ($pid > 0) $ids[$pid] = true;
+            $did = (int)($z["DndVarID"] ?? 0);
+            if ($did > 0) $ids[$did] = true;
+            foreach ($this->Liste((string)($z["WachSignalIDs"] ?? "")) as $wid) {
+                $w = (int)trim($wid);
+                if ($w > 0) $ids[$w] = true;
+            }
+        }
+        foreach ($this->ListeAus("Empfaenger") as $e) {
+            $aid = (int)($e["AnwesendVarID"] ?? 0);
+            if ($aid > 0) $ids[$aid] = true;
+            $did = (int)($e["DndVarID"] ?? 0);
+            if ($did > 0) $ids[$did] = true;
+        }
+        $gdnd = $this->ReadPropertyInteger("GlobalDndVarID");
+        if ($gdnd > 0) $ids[$gdnd] = true;
+
+        foreach (array_keys($ids) as $vid) {
+            if (IPS_VariableExists((int)$vid)) {
+                $this->RegisterMessage((int)$vid, VM_UPDATE);
+            }
+        }
     }
 
     public function Aufraeumen() {
@@ -1013,6 +1202,8 @@ class Meldungszentrale extends IPSModule {
     private function NachLaufAktualisieren() {
         $naechster = 0;
         $anzahl = 0;
+        $hatVorgehaltene = false;
+        $hatRuheVorgehaltene = false;
         // Der Index traegt die Metadaten, damit hier keine Datei gelesen
         // werden muss. Nur ihre Existenz wird geprueft: Verschwindet eine
         // Datei am Modul vorbei, behauptete der Zaehler sonst dauerhaft eine
@@ -1029,12 +1220,32 @@ class Meldungszentrale extends IPSModule {
             // widerspraeche sich selbst: "1" ueber "Keine offenen Meldungen".
             // Ihren Empfaenger erreicht sie ueber seine eigene Sicht und Push.
             if (empty($e["vertraulich"])) $anzahl++;
+            if (!empty($e["vorgehalten"])) {
+                $hatVorgehaltene = true;
+                if (!empty($e["vorgehaltenRuhe"])) $hatRuheVorgehaltene = true;
+            }
 
             // Die Faelligkeit dagegen gilt fuer ALLE Meldungen: Auch eine
             // vertrauliche muss punktgenau ablaufen.
             $kandidat = (int)$e["gueltigBis"];
             if ($naechster === 0 || $kandidat < $naechster) $naechster = $kandidat;
         }
+        if ($hatRuheVorgehaltene) {
+            $jetzt = time();
+            $gVon = $this->ReadPropertyString("RuheVon");
+            $gBis = $this->ReadPropertyString("RuheBis");
+            $rEnde = MZNachreichenGuard::naechstesRuheEnde($gVon, $gBis, $jetzt);
+            if ($rEnde > $jetzt && ($naechster === 0 || $rEnde < $naechster)) $naechster = $rEnde;
+            foreach ($this->ListeAus("Zonen") as $z) {
+                $zVon = trim((string)($z["RuheVon"] ?? ""));
+                $zBis = trim((string)($z["RuheBis"] ?? ""));
+                if ($zVon !== "" && $zBis !== "") {
+                    $zr = MZNachreichenGuard::naechstesRuheEnde($zVon, $zBis, $jetzt);
+                    if ($zr > $jetzt && ($naechster === 0 || $zr < $naechster)) $naechster = $zr;
+                }
+            }
+        }
+        $this->SetBuffer("HatVorgehaltene", $hatVorgehaltene ? "1" : "0");
         if (count($verwaist) > 0) {
             foreach ($verwaist as $id) unset($index[$id]);
             $this->SetBuffer("Index", json_encode($index));
@@ -1199,13 +1410,20 @@ class Meldungszentrale extends IPSModule {
 
     /** Bewusst ohne Meldungstext - der Index soll klein bleiben. */
     private function IndexEintrag(array $m): array {
-        return ["titel"         => mb_substr((string)$m["titel"], 0, 120),
-                "ereignis"      => (string)$m["ereignis"],
-                "dringlichkeit" => (string)$m["dringlichkeit"],
-                "vertraulich"   => (bool)$m["vertraulich"],
-                "erstellt"      => (int)$m["erstellt"],
-                "gueltigBis"    => (int)$m["gueltigBis"],
-                "aktionen"      => count($m["aktionen"])];
+        $vhKanaele = is_array($m["vorhalten"]["kanaele"] ?? null) ? $m["vorhalten"]["kanaele"] : [];
+        $hatRuhe = false;
+        foreach ($vhKanaele as $vhInfo) {
+            if (($vhInfo["grund"] ?? "") === "ruhezeit") { $hatRuhe = true; break; }
+        }
+        return ["titel"           => mb_substr((string)$m["titel"], 0, 120),
+                "ereignis"        => (string)$m["ereignis"],
+                "dringlichkeit"   => (string)$m["dringlichkeit"],
+                "vertraulich"     => (bool)$m["vertraulich"],
+                "erstellt"        => (int)$m["erstellt"],
+                "gueltigBis"      => (int)$m["gueltigBis"],
+                "aktionen"        => count($m["aktionen"]),
+                "vorgehalten"     => count($vhKanaele) > 0,
+                "vorgehaltenRuhe" => $hatRuhe];
     }
 
     private function IndexSetzen(array $m) {

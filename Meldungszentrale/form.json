@@ -669,6 +669,23 @@
           "caption": "Weiche Politikfilter aktiv (Praesenz, Anwesenheit, nicht stoeren, Ruhezeit, Mindestdringlichkeit)"
         },
         {
+          "type": "CheckBox",
+          "name": "VorhaltenAktiv",
+          "caption": "Vorgehaltene fluechtige Meldungen bei Praesenz, Rueckkehr oder nach Ruhezeit nachreichen"
+        },
+        {
+          "type": "NumberSpinner",
+          "name": "VorhaltenVerzoegerungSekunden",
+          "caption": "Verzoegerung nach Praesenz-/Rueckkehr-Signal (Sekunden)",
+          "minimum": 1
+        },
+        {
+          "type": "NumberSpinner",
+          "name": "VorhaltenAbstandSekunden",
+          "caption": "Mindestabstand zwischen gestaffelten Nachreichungen (Sekunden)",
+          "minimum": 3
+        },
+        {
           "type": "Label",
           "caption": "Abschalten setzt das Modul auf Phase-1-Verhalten zurueck. Die harten Schutzfilter - Adressierung, Darstellbarkeit, Vertraulichkeit, Aktionserlaubnis - bleiben dabei IMMER aktiv."
         },
