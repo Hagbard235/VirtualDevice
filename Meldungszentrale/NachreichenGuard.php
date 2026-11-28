@@ -147,4 +147,24 @@ class MZNachreichenGuard
         }
         return $kandidat;
     }
+
+    /**
+     * Returns true if at least one addressed recipient is present (true) or
+     * has no presence sensor / fail-open (null), or if no recipients are specified.
+     * Returns false only when all addressed recipients are explicitly absent (false).
+     *
+     * @param array<int, ?bool> $empfaengerZustaende
+     */
+    public static function empfaengerAnwesendFuerZone(array $empfaengerZustaende): bool
+    {
+        if (count($empfaengerZustaende) === 0) {
+            return true;
+        }
+        foreach ($empfaengerZustaende as $zustand) {
+            if ($zustand !== false) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

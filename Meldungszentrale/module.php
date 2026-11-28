@@ -675,6 +675,23 @@ class Meldungszentrale extends IPSModule {
                     if ($p === null) { /* fail-open: Filter uebersprungen */ }
                     elseif (!$p) return "keine_praesenz";
                 }
+                if ($m["dringlichkeit"] !== "alarm"
+                    && empty($m["anAlle"])
+                    && is_array($m["empfaenger"] ?? null)
+                    && count($m["empfaenger"]) > 0) {
+                    $empfZustaende = [];
+                    foreach ($m["empfaenger"] as $ek) {
+                        $e = $this->EmpfaengerFinden((string)$ek);
+                        if ($e === null || (int)$e["AnwesendVarID"] <= 0) {
+                            $empfZustaende[] = null;
+                        } else {
+                            $empfZustaende[] = $this->SignalLesen((int)$e["AnwesendVarID"], $failOpen);
+                        }
+                    }
+                    if (!MZNachreichenGuard::empfaengerAnwesendFuerZone($empfZustaende)) {
+                        return "nicht_anwesend";
+                    }
+                }
                 if ($this->WachSignal($z)) $wachUndErlaubt = true;
                 $d = $this->SignalLesen((int)$z["DndVarID"], $failOpen);
                 if ($d === true) $dnd = true;
@@ -1242,6 +1259,14 @@ class Meldungszentrale extends IPSModule {
                 if ($zVon !== "" && $zBis !== "") {
                     $zr = MZNachreichenGuard::naechstesRuheEnde($zVon, $zBis, $jetzt);
                     if ($zr > $jetzt && ($naechster === 0 || $zr < $naechster)) $naechster = $zr;
+                }
+            }
+            foreach ($this->ListeAus("Empfaenger") as $e) {
+                $eVon = trim((string)($e["RuheVon"] ?? ""));
+                $eBis = trim((string)($e["RuheBis"] ?? ""));
+                if ($eVon !== "" && $eBis !== "") {
+                    $er = MZNachreichenGuard::naechstesRuheEnde($eVon, $eBis, $jetzt);
+                    if ($er > $jetzt && ($naechster === 0 || $er < $naechster)) $naechster = $er;
                 }
             }
         }
